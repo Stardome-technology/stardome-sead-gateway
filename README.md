@@ -168,10 +168,33 @@ container.
 
 #### Getting a Let's Encrypt certificate with certbot
 
-certbot never writes into the mounted directory: it issues into
-`/etc/letsencrypt/live/<domain>/`, and the gateway reads only its mount. The
-bridge between the two is a **certbot deploy hook** that copies the pair into
-the mount and restarts the gateway after each renewal.
+certbot and the gateway never share a path. certbot issues into
+`/etc/letsencrypt/live/<domain>/`; the gateway reads only its mounted
+`secrets/` (or standalone `certs/`) directory. The two files the gateway
+needs are **copies** of two of certbot's files, under fixed names:
+
+| certbot issues (host) | the gateway reads (container) | copied to (host) |
+|---|---|---|
+| `/etc/letsencrypt/live/<domain>/fullchain.pem` — leaf + intermediate chain | `/etc/gateway/certs/server.crt` | `<mount>/server.crt` |
+| `/etc/letsencrypt/live/<domain>/privkey.pem` — the private key | `/etc/gateway/certs/server.key` | `<mount>/server.key` |
+
+(`<mount>` = `<stack clone>/secrets` or the standalone clone's `certs` — see
+[Where the certificate lives](#where-the-certificate-lives-host-path-vs-container-path).)
+The other certbot files (`cert.pem` alone, `chain.pem`) are not what the
+gateway wants: it needs the **full chain** as `server.crt`. Nothing is
+automatic: a renewal lands only in `/etc/letsencrypt/`, so a **deploy hook**
+is what copies the pair into the mount and restarts the gateway. One-time
+setup and renewal are the same two `install` commands:
+
+```bash
+sudo install -m 0644 -o root -g 10001 \
+  /etc/letsencrypt/live/<domain>/fullchain.pem <mount>/server.crt
+sudo install -m 0640 -o root -g 10001 \
+  /etc/letsencrypt/live/<domain>/privkey.pem  <mount>/server.key
+sudo docker restart stardome-sead-gateway-1
+```
+
+The steps below wrap exactly these commands into the certbot flow.
 
 1. Install certbot from its snap — self-updating and current (the Ubuntu
    archive build lags, e.g. no ACME Renewal Information support):
@@ -191,7 +214,7 @@ the mount and restarts the gateway after each renewal.
    If nginx fronts the host, use `--nginx` instead — see
    [Letting nginx terminate TLS instead](#letting-nginx-terminate-tls-instead).
 
-3. Install a deploy hook so every renewal lands in the gateway's mount. For
+3. Install a deploy hook so every renewal re-runs the copy above. For
    the combined stack, write
    `sudo tee /etc/letsencrypt/renewal-hooks/deploy/sead-gateway-cert.sh`:
 
