@@ -134,9 +134,9 @@ The gateway terminates TLS using the certificate and key you point
 - **Production / cross-org (default posture) — public cert.** Use a
   Let's Encrypt (or other CA) certificate for the gateway's public hostname.
   Third-party orgs' brokers/nodes then trust it through the standard PKI with
-  no manual CA distribution. Obtain one with `certbot` (see
-  `stardome-sead/docs/setup-vps.md` for the Nginx+certbot flow) and set the
-  cert/key paths in `.env`.
+  no manual CA distribution. Get and renew one with `certbot` as
+  [Getting a Let's Encrypt certificate with certbot](#getting-a-lets-encrypt-certificate-with-certbot)
+  describes.
 - **Isolated / own-party only — self-signed.** For isolated deployments where
   every node is under your control, a self-signed cert avoids public cert
   issuance. Mount `./certs/server.{crt,key}` and have your own clients trust
@@ -148,6 +148,91 @@ The gateway terminates TLS using the certificate and key you point
 > *transport* encryption — it must not become a second authority layered on
 > top of the DAG. Keep transport trust (public PKI at the edge, private CA/mTLS
 > internally) separate from SEAD identity.
+
+#### Where the certificate lives: host path vs container path
+
+`GATEWAY_TLS_CERT`/`GATEWAY_TLS_KEY` default to `/etc/gateway/certs/server.crt`
+and `server.key` — **paths inside the gateway container**. The host has no
+`/etc/gateway`: Compose bind-mounts a host directory there read-only, and that
+host directory is where you place the pair.
+
+| Deployment | Host directory (mount source) | Container path |
+|---|---|---|
+| Combined SEAD stack (`stardome-sead` compose) | `<stack clone>/secrets` | `/etc/gateway/certs` |
+| This repo, standalone | `./certs` | `/etc/gateway/certs` |
+
+So on a full node the files are `<stack clone>/secrets/server.crt` and
+`server.key` — never `/etc/gateway/...` on the host. The gateway reads its
+certificate **only at startup**: after replacing the pair, restart the gateway
+container.
+
+#### Getting a Let's Encrypt certificate with certbot
+
+certbot never writes into the mounted directory: it issues into
+`/etc/letsencrypt/live/<domain>/`, and the gateway reads only its mount. The
+bridge between the two is a **certbot deploy hook** that copies the pair into
+the mount and restarts the gateway after each renewal.
+
+1. Install certbot from its snap — self-updating and current (the Ubuntu
+   archive build lags, e.g. no ACME Renewal Information support):
+
+   ```bash
+   sudo snap install --classic certbot
+   sudo ln -sf /snap/bin/certbot /usr/local/bin/certbot
+   ```
+
+2. Issue the certificate for the gateway's public hostname. When the gateway
+   serves `30080` itself and nothing listens on port 80, use standalone:
+
+   ```bash
+   sudo certbot certonly --standalone -d edge.example.com
+   ```
+
+   If nginx fronts the host, use `--nginx` instead — see
+   [Letting nginx terminate TLS instead](#letting-nginx-terminate-tls-instead).
+
+3. Install a deploy hook so every renewal lands in the gateway's mount. For
+   the combined stack, write
+   `sudo tee /etc/letsencrypt/renewal-hooks/deploy/sead-gateway-cert.sh`:
+
+   ```bash
+   #!/usr/bin/env bash
+   set -euo pipefail
+   SEAD_DIR=/home/ubuntu/stardome-sead   # the stack clone; standalone: its ./certs
+   [ -d "$SEAD_DIR/secrets" ] || exit 0
+   install -m 0644 -o root -g 10001 "$RENEWED_LINEAGE/fullchain.pem" "$SEAD_DIR/secrets/server.crt"
+   install -m 0640 -o root -g 10001 "$RENEWED_LINEAGE/privkey.pem"  "$SEAD_DIR/secrets/server.key"
+   docker restart stardome-sead-gateway-1 || true
+   ```
+
+   then `sudo chmod 755` it. The `root:10001` owner with mode `0640` on the
+   key is what the gateway needs: it runs as uid `10001` with all capabilities
+   dropped, so it reads the key through its group and cannot rewrite it.
+
+4. Check the whole chain:
+
+   ```bash
+   sudo certbot renew --dry-run
+   ```
+
+   The snap's dry-run waits a random delay of a few minutes before simulating;
+   a pause is not a hang.
+
+The
+[`gateway_tls` role of the node playbook](https://github.com/Stardome-technology/stardome-sead-node-playbook/blob/v0.1.0/README.md#gateway_tls)
+automates exactly this flow in its `acme_http01` mode: issue, deploy hook,
+restart.
+
+#### Letting nginx terminate TLS instead
+
+If nginx already fronts the host on `443`, the gateway needs no certificate of
+its own: set `GATEWAY_TLS_ENABLED=false`, publish `30080` on `127.0.0.1` only
+(in a Compose override of your own), and let nginx use the certbot
+certificate (`/etc/letsencrypt/live/<domain>/fullchain.pem`) directly and
+proxy to the gateway over plain HTTP. This is how the Stardome IPFS-auth
+nodes run. `stardome-sead`'s
+[setup-vps.md](https://github.com/Stardome-technology/stardome-sead/blob/main/docs/setup-vps.md#6-nginx-reverse-proxy)
+shows the nginx site config for that variant.
 
 ## Public ports to open
 
